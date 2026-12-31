@@ -2,8 +2,8 @@
 
 The package registry for the [Fahr](https://github.com/PUtils/Fahr) language. It is a
 content-addressed store: each library version is a bundle named by its SHA-256 digest, an
-index names the versions of each library, and an optional signature lets `frc` tell a
-tampered registry from an honest one.
+index names the versions of each library, and a signature ties every index to the
+principal who publishes it.
 
 `frc` reads a registry that the `FRC_REGISTRY` environment variable points at. A local
 folder is supported today; point it at a checkout of this repository:
@@ -12,63 +12,150 @@ folder is supported today; point it at a checkout of this repository:
 FRC_REGISTRY=/path/to/fahr-registry frc build
 ```
 
-A library takes its version from this registry when its `fahr.config` line names neither a
-`folder` nor a `git` source:
-
-```fahr-config
-libs {
-    geometry version "1.4.2";
-}
-```
+Libraries are named `@principal/name`. The principal is the publisher's identity: only the
+holder of a principal's enrolled key can publish or delist under it.
 
 ## Layout
 
+The repository holds two kinds of files, and a pull request changes only one kind.
+
+**Data**: what consumers read.
+
 ```
-root.txt                      registry metadata; a "principal <name>" line names the signing identity
-allowed_signers               the signing keys, in ssh allowed_signers format
-index/<ab>/<name>             one library's versions, newest or oldest chosen by the config's spec
-index/<ab>/<name>.sig         an ssh signature over that index file (optional)
-blobs/<ab>/<digest>.tar       a library version's bundle, named by its digest
+root.txt                         registry metadata
+allowed_signers                  the enrolled principals' keys, in ssh allowed_signers format
+index/@<principal>/<name>        one library's versions
+index/@<principal>/<name>.sig    the principal's ssh signature over that index file
+blobs/<ab>/<hex>.tar             a library version's bundle, named by its SHA-256
 ```
 
-`<ab>` is the first two characters of the library name (for an index path) or of the hex
-digest (for a blob path), which keeps any one directory small.
+`<ab>` is the first two hex digits of the bundle's digest.
+
+**Code**: everything else (this README, `scripts/`, `.github/`).
 
 ### The index
 
-`index/<ab>/<name>` has one line per published version:
+`index/@<principal>/<name>` has one line per event, oldest first:
 
 ```
-<version> sha256:<hex-digest> <blob-path>
+<version> sha256:<hex> blobs/<ab>/<hex>.tar      a release
+<version> delisted                               a delist of an earlier release
 ```
 
-- **version** is `X.Y.Z`.
+- **principal** is `[a-z0-9][a-z0-9-]*`, at most 39 characters.
+- **name** is `[a-z][a-z0-9-]*`, at most 64 characters.
+- **version** is `X.Y.Z`, without leading zeros. A version is released once and never
+  changes; it can be delisted once, after its release.
 - **digest** is the SHA-256 of the bundle, with a `sha256:` prefix.
-- **blob-path** is the bundle's path, relative to the registry root (for example
-  `blobs/ge/<digest>.tar`).
 
-`frc` picks a version from this file by the config's spec (an exact version, a `^` range,
-`latest`, or `first`), fetches the named blob, and **always** checks its SHA-256 against the
-digest before unpacking. A mismatch is a hard error: the registry may be tampered.
+The file is **append-only**. A delist is an appended line, not a removal: the release line
+and its blob stay, so a project whose `fahr.lock` already pins that digest still builds,
+while new resolution skips the version. Because the file only grows, an old signed copy of
+it can never be replayed to roll it back.
+
+`frc` picks a version by the config's spec (an exact version, a `^` range, `latest`, or
+`first`), fetches the named blob, and **always** checks its SHA-256 against the digest
+before unpacking. A mismatch is a hard error: the registry may be tampered.
 
 ### The bundle
 
 Each blob is a `tar` of a library's source. It must contain `<name>.ifahr`, the library's
-interface; the rest is the library's `.fahr` sources.
+interface, at its root, and no absolute or `..` paths; the rest is the library's `.fahr`
+sources. A bundle may be at most 16 MiB.
 
 ### Signatures
 
-The digest is the root of trust; a signature is an extra check on the index. Each
-`index/<ab>/<name>` may be signed with `ssh-keygen -Y sign -n fahr-registry`, the signature
-stored beside it as `<name>.sig`. `frc` verifies it with `ssh-keygen -Y verify` against the
-keys in `allowed_signers` and the `principal` named in `root.txt`. A signature that is
-present and does not verify is a hard error; a missing signature, key, or tool only warns,
-and the digest still stands.
+The digest is the root of trust; the signature says who published it. Every
+`index/@<principal>/<name>` is signed with
 
-To enable signing, add `allowed_signers` (one line per key, in the form
-`<principal> ssh-ed25519 <key>`) and a `root.txt` with a matching `principal <name>` line.
+```sh
+ssh-keygen -Y sign -f <key> -n fahr-registry index/@<principal>/<name>
+```
+
+and the signature stored beside it as `<name>.sig`. It verifies with `ssh-keygen -Y verify`
+against `allowed_signers`, with the path's principal as the identity:
+
+```sh
+ssh-keygen -Y verify -f allowed_signers -I <principal> -n fahr-registry \
+    -s index/@<principal>/<name>.sig < index/@<principal>/<name>
+```
+
+`allowed_signers` has one line per key:
+
+```
+<principal> namespaces="fahr-registry" ssh-ed25519 <base64-key> [comment]
+```
+
+The principal is a plain name, never a pattern, and the key is ed25519.
+
+## Publishing
+
+Every change is a pull request. The `registry-gate` check (`scripts/gate.sh`) sorts it by
+the paths it touches.
+
+**A data pull request** (only `index/` and `blobs/`) publishes or delists. It passes when:
+
+- it touches the entries of exactly one principal, `index/@<principal>/...`, plus the
+  blobs its new lines name;
+- every changed index file only grows: the old file is an exact prefix of the new one;
+- every changed index file has a `.sig` that verifies as that principal against the
+  `allowed_signers` already on `main` (a key added in the same pull request counts for
+  nothing);
+- every line is well formed, no version is released twice, and a delist follows its
+  release;
+- every new release's blob is present, a regular file, its SHA-256 matches its name and
+  index line, and it is a tar bundle holding `<name>.ifahr`;
+- it adds no blob that no new line names, and removes nothing.
+
+A data pull request that passes is merged automatically, with no review. The publisher
+signs; the gate checks the signature; nobody else is involved.
+
+**A signers pull request** (only `allowed_signers` or `root.txt`) enrols a principal or
+changes registry metadata. The gate checks its format, and a maintainer always reviews it:
+a key cannot enrol itself. Once a principal is enrolled, its data pull requests merge
+without review.
+
+**A code pull request** (anything else) goes through ordinary review. The data gate does not
+apply to it.
+
+**A pull request that mixes kinds** is rejected: split it.
+
+To run the gate locally, from a clone with both commits present:
+
+```sh
+scripts/gate.sh origin/main HEAD
+```
+
+`scripts/test-gate.sh` runs the gate against good and malicious fixture pull requests, using
+throwaway keys. Both need only `sh`, `git`, `ssh-keygen`, `tar` and `sha256sum` (or
+`shasum`).
+
+### Packages with native code
+
+The registry accepts bundles that contain native code. Whether to build one is the
+consumer's decision, so `frc` is to warn before it installs a library that carries native
+code.
+
+## Repository settings
+
+The gate runs as a `pull_request_target` workflow, so it always runs the checks on `main`
+and reads the pull request only as data. For data pull requests to merge on their own, the
+repository needs:
+
+1. **Settings → General → Pull Requests → Allow auto-merge** on.
+2. A ruleset (or branch protection) on `main` that **requires the `gate` status check** to
+   pass before merging. Leave required reviews off: only maintainers can merge code and
+   signers pull requests, and the gate never marks those for auto-merge.
+3. **Squash merging** allowed (the default); the gate enables auto-merge as a squash.
+
+The workflow asks for `contents: write` and `pull-requests: write` itself, which enabling
+auto-merge needs. With the ruleset on, direct pushes to `main` also need the check, unless
+a maintainer is on the ruleset's bypass list.
+
+Without these, the gate still runs and reports, and a maintainer merges passing data pull
+requests by hand.
 
 ## Status
 
-Empty, and ready to receive packages. Remote fetch (over git or HTTP) is not wired yet; use
-a local checkout through `FRC_REGISTRY` for now.
+Ready to receive packages once the first principal is enrolled. Remote fetch (over git or
+HTTP) is not wired into `frc` yet; use a local checkout through `FRC_REGISTRY` for now.
