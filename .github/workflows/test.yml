@@ -1,0 +1,21 @@
+# Runs the gate's own tests when its code changes.
+name: gate-tests
+
+on:
+  pull_request:
+    paths: ['scripts/**', '.github/workflows/**']
+  push:
+    branches: [main]
+    paths: ['scripts/**', '.github/workflows/**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sh scripts/test-gate.sh

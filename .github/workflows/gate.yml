@@ -1,0 +1,61 @@
+# The registry gate. It runs from the base branch (pull_request_target), so a pull request cannot change the checks it is
+# held to; the pull request's commits are fetched as data and never run. A data change that passes is marked for
+# auto-merge; signer and code changes pass the check but wait for a maintainer.
+name: registry-gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: write        # enabling auto-merge needs it; nothing in this job writes to the repository
+  pull-requests: write
+
+concurrency:
+  group: registry-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the base branch (the trusted gate)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request as data
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "+refs/pull/$PR/head:refs/gate/head"
+
+      - name: Gate
+        id: gate
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [ "$(git rev-parse refs/gate/head)" = "$HEAD_SHA" ] || { echo "the pull request moved while the gate ran; it will run again"; exit 1; }
+          sh scripts/gate.sh --github-output "$GITHUB_OUTPUT" HEAD "$HEAD_SHA" | tee "$RUNNER_TEMP/report"
+          status=${PIPESTATUS[0]}
+          { echo '```'; cat "$RUNNER_TEMP/report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+        shell: bash {0}
+
+      - name: Mark for auto-merge
+        if: steps.gate.outputs.automerge == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA" \
+            || echo "::warning::auto-merge could not be enabled (is 'Allow auto-merge' on, with the registry-gate check required on main?); a maintainer can merge this data change by hand"
+
+      - name: Note a maintainer review
+        if: steps.gate.outputs.automerge != 'yes'
+        env:
+          KIND: ${{ steps.gate.outputs.kind }}
+        run: echo "::notice::a $KIND change; a maintainer reviews and merges it"
